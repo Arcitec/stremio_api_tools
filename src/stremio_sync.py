@@ -1,9 +1,25 @@
 #!/usr/bin/env python3
-
 """
-TODO: Implement multi-profile support? It's probably just a very simple additional
-API argument based on the IDs returned by getUser. I don't have a premium account
-and never will, so I can't implement it. Pull requests are welcome.
+Stremio Library & Watch Activity Sync Reference Implementation
+==============================================================
+Incrementally synchronizes a Stremio profile's `libraryItem` collection to
+`<output_dir>/<profile_id>/stremio_data.json`, with batching, rate-limit pauses,
+atomic crash-safe checkpoints, and multi-profile support.
+
+Profile Resolution & Sync Flow
+------------------------------
+Stremio determines which profile's library to access from the `authKey` provided
+to datastore RPCs (`datastoreMeta` / `datastoreGet`):
+  1. `get_user()` fetches the user/account document for the supplied `authKey` token.
+  2. `resolve_profiles()` and `match_profile()` parse `premiumPrefs.userProfiles`
+     and select the target profile (defaulting to the profile belonging to the
+     supplied `authKey`).
+  3. `try_cached_profile_key()` reuses any cached sub-profile `authKey` from
+     the profile's `stremio_data.json` while it remains valid; otherwise
+     `authenticate_profile()` uses the master account `authKey` to mint a new
+     profile-scoped `authKey`.
+  4. `sync_to_json()` uses that profile-scoped `authKey` for `datastoreMeta`
+     and `datastoreGet`, storing incremental state per `<profile_id>`.
 """
 
 import argparse
@@ -15,6 +31,7 @@ import os
 import threading
 import time
 import zlib
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
@@ -23,7 +40,7 @@ import requests
 # WARNING: Batch size is technically not limited on the server-side, but they may
 # return errors if their response ends up being too big. The default 500 is safe.
 API_BASE = "https://api.strem.io/api"
-DEFAULT_OUTPUT_FILE = Path("output/stremio_data.json")
+DEFAULT_OUTPUT_DIR = Path("output")
 DEFAULT_BATCH_SIZE = 500
 DEFAULT_SLEEP_SECONDS = 1.0
 # NOTE: Tuned so dead connections fail fast while large responses have sufficient time.
@@ -42,6 +59,34 @@ def _get_rpc_session() -> requests.Session:
             if _RPC_SESSION is None:
                 _RPC_SESSION = requests.Session()
     return _RPC_SESSION
+
+
+@dataclass
+class StremioProfile:
+    """Represents a Stremio user profile discovered via `getUser`."""
+
+    id: str
+    name: str
+    has_pin: bool
+    main: bool
+    auth_key: str | None = field(default=None, repr=False)
+
+
+@dataclass(frozen=True)
+class SyncResult:
+    """Summary of a `sync_to_json` run."""
+
+    profile: StremioProfile
+    output_path: Path
+    resumed: bool
+    datastore_meta_updated: int
+    fetched_this_run: int
+    remaining_count: int
+    purged_count: int
+    library_count: int
+    activity_count: int
+    account_debug_dir: Path | None = None
+    profile_debug_dir: Path | None = None
 
 
 def save_atomic(path: Path, data: Any) -> None:
@@ -112,6 +157,259 @@ def stremio_rpc(
     if raw_data.get("error"):
         raise RuntimeError(f"Stremio API error on {method}: {raw_data['error']}")
     return raw_data.get("result")
+
+
+def get_user(auth_key: str, debug_dir: Path | None = None) -> dict[str, Any]:
+    """
+    Fetch the Stremio user document for `auth_key` (either the root account
+    document for a master token, or the sub-profile document for a scoped token).
+    """
+    result = stremio_rpc(
+        "getUser",
+        {"type": "GetUser", "authKey": auth_key},
+        debug_dir=debug_dir,
+    )
+    if not isinstance(result, dict):
+        raise TypeError(f"Unexpected response from getUser: {result!r}")
+    return result
+
+
+def resolve_profiles(
+    user: dict[str, Any],
+    account_auth_key: str | None = None,
+) -> list[StremioProfile]:
+    """
+    Parse all profiles from a `getUser` result, sorted with the main profile first.
+
+    Every account token (master or sub-profile) receives the full
+    `premiumPrefs.userProfiles` map in `getUser`. When `account_auth_key` is
+    provided, the profile matching `user["_id"]` (the main profile for a master
+    token, or the active sub-profile for a sub-profile token) gets `auth_key`
+    populated immediately.
+
+    Note: Sub-profile tokens can inspect all profiles on the account, but cannot
+    switch to other profiles; only a master account token can authenticate
+    sub-profiles via `authenticate_profile()`.
+    """
+
+    def require_str(
+        mapping: dict[str, Any],
+        field_name: str,
+        *,
+        strip: bool = True,
+        allow_empty: bool = False,
+    ) -> str:
+        value = mapping.get(field_name)
+        if not isinstance(value, str):
+            raise TypeError(f"Unexpected {field_name!r} in getUser: {value!r}")
+        result = value.strip() if strip else value
+        if not allow_empty and not result:
+            raise TypeError(f"Empty {field_name!r} in getUser: {value!r}")
+        return result
+
+    def require_dict(mapping: dict[str, Any], field_name: str) -> dict[str, Any]:
+        value = mapping.get(field_name)
+        if not isinstance(value, dict):
+            raise TypeError(f"Unexpected {field_name!r} in getUser: {value!r}")
+        return value
+
+    # `_id` is whichever profile the token belongs to. For sub-profile tokens,
+    # `parent_id` holds the main account profile ID; for master tokens,
+    # `parent_id` is absent and `_id` itself is the main profile.
+    user_id = require_str(user, "_id")
+    main_profile_id = require_str(user, "parent_id") if "parent_id" in user else user_id
+
+    # Generate a list of available profiles.
+    premium_prefs = require_dict(user, "premiumPrefs")
+    raw_profiles = require_dict(premium_prefs, "userProfiles")
+
+    if not raw_profiles:
+        raise RuntimeError(
+            "Stremio getUser response contained an empty 'userProfiles' map."
+        )
+
+    profiles: list[StremioProfile] = []
+    for profile_id, info in raw_profiles.items():
+        if not isinstance(profile_id, str) or not (
+            clean_profile_id := profile_id.strip()
+        ):
+            raise TypeError(f"Unexpected profile ID in 'userProfiles': {profile_id!r}")
+        if not isinstance(info, dict):
+            raise TypeError(
+                f"Unexpected profile entry for {clean_profile_id!r}: {info!r}"
+            )
+
+        profile_name = (
+            require_str(info, "name", allow_empty=True) if "name" in info else ""
+        ) or "Stremio"
+
+        profiles.append(
+            StremioProfile(
+                id=clean_profile_id,
+                name=profile_name,
+                has_pin=(info.get("hasPin") is True),
+                main=(clean_profile_id == main_profile_id),
+                auth_key=(
+                    # NOTE: We normalize empty `account_auth_key` strings to None.
+                    (account_auth_key or None) if clean_profile_id == user_id else None
+                ),
+            )
+        )
+
+    if not any(p.main for p in profiles):
+        raise RuntimeError(
+            f"Stremio getUser response did not contain main profile {main_profile_id!r} in 'userProfiles'."
+        )
+    if not any(p.id == user_id for p in profiles):
+        raise RuntimeError(
+            f"Stremio getUser response did not contain active profile {user_id!r} in 'userProfiles'."
+        )
+
+    # Ensure main profile is always first, while preserving order of the others.
+    profiles.sort(key=lambda p: p.main, reverse=True)
+    return profiles
+
+
+def match_profile(
+    profiles: list[StremioProfile],
+    selector: str | None = None,
+) -> StremioProfile:
+    """
+    Resolve a profile selector (by exact ID first, then case-insensitive display name).
+    When `selector` is `None` or blank, defaults to the single profile with
+    `auth_key` populated (falling back to `profiles[0]` if none have a key).
+    """
+    if not profiles:
+        raise ValueError("No profiles available to select from.")
+
+    if selector is not None and not isinstance(selector, str):
+        raise TypeError(f"Unexpected profile selector type: {selector!r}")
+
+    needle = selector.strip() if selector is not None else ""
+
+    # Auto-detect when no selector provided.
+    if not needle:
+        has_key = [p for p in profiles if p.auth_key]
+        if len(has_key) == 1:
+            return has_key[0]
+        if len(has_key) > 1:
+            ids = ", ".join(f"{p.name!r} ({p.id})" for p in has_key)
+            raise ValueError(
+                f"Multiple profiles have an auth key set; specify a profile explicitly: {ids}"
+            )
+        return profiles[0]
+
+    # Search by exact ID first, then case-insensitive display name.
+    folded = needle.casefold()
+    matches = [p for p in profiles if p.id == needle] or [
+        p for p in profiles if p.name.casefold() == folded
+    ]
+
+    if not matches:
+        available = ", ".join(f"{p.name!r} ({p.id})" for p in profiles)
+        raise ValueError(
+            f"Profile {selector!r} not found. Available profiles: {available}"
+        )
+    if len(matches) > 1:
+        ids = ", ".join(p.id for p in matches)
+        raise ValueError(
+            f"Multiple profiles match name {selector!r}; specify profile ID instead: {ids}"
+        )
+
+    return matches[0]
+
+
+def try_cached_profile_key(
+    cached_key: Any,
+    expected_profile_id: str,
+    debug_dir: Path | None = None,
+) -> str | None:
+    """
+    Validate a previously cached sub-profile `authKey` against `getUser` and
+    return it if still accepted for `expected_profile_id`.
+
+    Why sub-profile keys must be cached and reused:
+    -----------------------------------------------
+    Every call to `premiumPrefs/authenticateProfile` mints a brand-new session
+    token in Stremio's server database rather than returning an existing one.
+    Re-authenticating on every sync run would flood Stremio's backend with
+    orphaned tokens and force PIN entry on every execution for PIN-protected
+    profiles. Persisting the sub-profile `authKey` in the profile's
+    `stremio_data.json` and probing it here lets incremental syncs reuse the
+    same session token for as long as it remains valid.
+
+    Returns `None` when `cached_key` is missing, malformed, rejected by Stremio
+    (expired/revoked token), or belongs to a different profile ID. Transient
+    network errors and 5xx server failures are re-raised rather than treated as
+    token expiration, so temporary outages do not trigger redundant logins.
+    """
+    if not isinstance(cached_key, str) or not (clean_key := cached_key.strip()):
+        return None
+
+    try:
+        cached_user = get_user(clean_key, debug_dir=debug_dir)
+    except requests.HTTPError as exc:
+        # Check for HTTP 401 Unauthorized / 403 Forbidden.
+        if exc.response is not None and exc.response.status_code in (401, 403):
+            return None
+        # Re-raise unexpected errors.
+        raise
+    except (RuntimeError, TypeError):
+        # Treat expected parsing/data-related errors as "invalid key".
+        return None
+
+    return clean_key if cached_user.get("_id") == expected_profile_id else None
+
+
+def authenticate_profile(
+    account_auth_key: str,
+    profile: StremioProfile,
+    pin: str | None = None,
+    debug_dir: Path | None = None,
+) -> None:
+    """
+    Populate `profile.auth_key` in place with a profile-scoped session token
+    to be used for Stremio's `datastore*` API calls.
+
+    Acts as a no-op when `profile.auth_key` is already populated (which happens
+    for the main account profile or when the caller supplied an already-scoped
+    sub-profile `authKey`). Otherwise, uses the master `account_auth_key`
+    to retrieve the target sub-profile's session token.
+
+    Note: Sub-profile tokens cannot switch profiles; attempting to authenticate
+    another profile with a sub-profile `account_auth_key` will fail with HTTP 403.
+    """
+    if profile.auth_key:
+        return
+
+    clean_pin = (pin or "").strip()
+    if profile.has_pin and not clean_pin:
+        raise ValueError(
+            f"Profile {profile.name!r} ({profile.id}) requires a PIN "
+            "(provide --pin or set STREMIO_PROFILE_PIN)."
+        )
+
+    # Retrieving a profile-scoped session key requires a master account key;
+    # main profiles must NOT call this endpoint, and sub-profile tokens cannot
+    # switch to other profiles (the server rejects that with 403 Forbidden).
+    auth_res = stremio_rpc(
+        "premiumPrefs/authenticateProfile",
+        {
+            "type": "AuthenticateProfile",
+            "authKey": account_auth_key,
+            "profileId": profile.id,
+            "pin": clean_pin,
+        },
+        debug_dir=debug_dir,
+    )
+    if (
+        not isinstance(auth_res, dict)
+        or not isinstance(auth_res.get("authKey"), str)
+        or not auth_res["authKey"]
+    ):
+        raise RuntimeError(f"Stremio sent no session for profile {profile.id!r}")
+
+    profile.auth_key = auth_res["authKey"]
 
 
 def decode_watched_bitfield(watched_str: str) -> dict[str, Any]:
@@ -235,6 +533,11 @@ def normalize_item(item: dict[str, Any]) -> dict[str, Any]:
         "id": item.get("_id"),  # Media ID (such as IMDB `ttX` or `kitsu:X`).
         "name": item.get("name"),
         "type": item.get("type"),
+        # NOTE: The response may also have a "temp" boolean field which is only
+        # used for non-library items, and probably indicates watch history that
+        # may be garbage collected by Stremio's database in the future. However,
+        # my own library has "temp" entries that are over 3 years old, so it's
+        # not clear exactly why they expose that flag. It's useless for us.
         "in_library": not item.get("removed", False),
         "added_at": item.get("_ctime"),  # Creation time.
         "modified_at": item.get("_mtime"),  # Modification time.
@@ -297,6 +600,7 @@ def load_existing_dump(path: Path) -> dict[str, Any]:
             "fetch_items": [],
         },
         "user": {},
+        "profile": {},
         "items_by_id": {},
         "library": [],
         "watch_activity": [],
@@ -305,21 +609,24 @@ def load_existing_dump(path: Path) -> dict[str, Any]:
 
 def sync_to_json(
     auth_key: str,
-    output_path: Path = DEFAULT_OUTPUT_FILE,
+    output_dir: Path = DEFAULT_OUTPUT_DIR,
     batch_size: int = DEFAULT_BATCH_SIZE,
     sleep_seconds: float = DEFAULT_SLEEP_SECONDS,
+    profile: str | None = None,
+    pin: str | None = None,
     debug: bool = False,
-) -> dict[str, Any]:
+) -> SyncResult:
     """
-    Incrementally synchronize Stremio's `libraryItem` collection to a local JSON file.
+    Incrementally synchronize a Stremio profile's `libraryItem` collection to:
+        `<output_dir>/<profile_id>/stremio_data.json`
 
     Sync & Resume State Machine:
     ----------------------------
-    Stremio's `datastoreMeta` returns `[item_id, mtime_ms]` tuples for the entire
-    collection in a single unpaginated call, where `mtime_ms` is a server-side
-    Unix epoch timestamp in milliseconds.
+    Stremio's `datastoreMeta` returns `[item_id, mtime_ms]` tuples for the target
+    profile's collection in a single unpaginated call, where `mtime_ms` is a
+    server-side Unix epoch timestamp in milliseconds.
 
-    `sync_progress` persists two fields:
+    Our `sync_progress` state persists two fields:
       - `datastore_meta_updated`: Highest `mtime_ms` seen in the `datastoreMeta`
         snapshot that initiated the current sync cycle.
       - `fetch_items`: Queue of item IDs still waiting to be fetched via `datastoreGet`.
@@ -340,15 +647,30 @@ def sync_to_json(
     `datastore_meta_updated` is ONLY updated at the START of a new sync (immediately
     after `datastoreMeta` returns), NEVER when batches finish. If a sync takes hours
     or days to drain across rate-limited runs, any item from an early batch that gets
-    modified on the server mid-sync will have `mtime_ms > datastore_meta_updated` and
-    is guaranteed to be picked up on the subsequent sync cycle.
+    modified on the server mid-sync will therefore have `mtime_ms > datastore_meta_updated`
+    and is guaranteed to be picked up on the subsequent sync cycle.
     """
     if batch_size < 1:
         raise ValueError("batch_size must be at least 1")
     if sleep_seconds < 0:
         raise ValueError("sleep_seconds cannot be negative")
 
-    debug_dir = output_path.resolve().parent / "api_responses" if debug else None
+    account_debug_dir = output_dir.resolve() / "api_responses" if debug else None
+
+    # 1. Verify caller token via `getUser` and resolve the target profile.
+    user = get_user(auth_key, debug_dir=account_debug_dir)
+    is_master_auth_key = "parent_id" not in user
+    selected_profile = match_profile(
+        resolve_profiles(user, account_auth_key=auth_key),
+        selector=profile,
+    )
+
+    # Each profile maintains an isolated `libraryItem` collection and independent
+    # `mtime` timestamps on the server, so sync state is stored per profile ID.
+    profile_dir = output_dir.resolve() / selected_profile.id
+    output_path = profile_dir / "stremio_data.json"
+    profile_debug_dir = profile_dir.resolve() / "api_responses" if debug else None
+
     dump = load_existing_dump(output_path)
     sync_progress: dict[str, Any] = dump["sync_progress"]
     items_by_id: dict[str, Any] = dump.get("items_by_id", {})
@@ -362,12 +684,73 @@ def sync_to_json(
         dump["watch_activity"] = watch_activity
         save_atomic(output_path, dump)
 
-    # 1. Verify token and refresh user profile.
-    user = stremio_rpc("getUser", {"authKey": auth_key}, debug_dir=debug_dir)
+    # 2. Reuse a valid cached sub-profile token when available; otherwise mint one.
+    #    (If the caller already passed a sub-profile token directly, `is_master_auth_key`
+    #    is False and `selected_profile.auth_key` is already populated from step 1.)
+    had_cached_key = False
+    if not selected_profile.auth_key and is_master_auth_key:
+        profile_meta = dump.get("profile")
+        cached_key = (
+            profile_meta.get("auth_key") if isinstance(profile_meta, dict) else None
+        )
+        had_cached_key = isinstance(cached_key, str) and bool(cached_key.strip())
+        selected_profile.auth_key = try_cached_profile_key(
+            cached_key,
+            selected_profile.id,
+            debug_dir=account_debug_dir,
+        )
+
+    minted_new_token = False
+    if not selected_profile.auth_key:
+        authenticate_profile(
+            auth_key,
+            selected_profile,
+            pin=pin,
+            debug_dir=account_debug_dir,
+        )
+        minted_new_token = True
+
+    if not selected_profile.auth_key:
+        raise RuntimeError(
+            f"No session key available for profile {selected_profile.id!r}"
+        )
+    datastore_auth_key = selected_profile.auth_key
+
+    # NOTE: When `getUser` was performed directly with a sub-profile token (`parent_id`
+    # exists in the API response), Stremio's `getUser` response anonymizes the account's
+    # `email` field as `profile<profile_id>@stremio.com`.
     dump["user"] = {
-        "id": user.get("_id"),
+        "id": user.get("parent_id") or user.get("_id"),
         "email": user.get("email"),
     }
+    dump["profile"] = {
+        "id": selected_profile.id,
+        "name": selected_profile.name,
+        "main": selected_profile.main,
+        # NOTE: Never write the master key to disk. It's pointless, since the caller
+        # always has to provide it when interacting with that profile. We only need
+        # to persist the sub-profile tokens, so that we can use `--profile` to switch
+        # on the fly without constantly minting new sub-profile access tokens.
+        "auth_key": selected_profile.auth_key if not selected_profile.main else None,
+    }
+    # Persist newly minted sub-profile tokens immediately so they are never orphaned
+    # if `datastoreMeta` or subsequent batches are interrupted before checkpointing.
+    if minted_new_token:
+        save_atomic(output_path, dump)
+        reason = (
+            "cached token expired or invalid"
+            if had_cached_key
+            else "no cached token found"
+        )
+        print(
+            f"Minted new session token for sub-profile {selected_profile.name!r} "
+            f"({selected_profile.id}, {reason}) -> cached in '{output_path}'"
+        )
+
+    print(
+        f"Active profile: {selected_profile.name} "
+        f"({selected_profile.id}, main={selected_profile.main})"
+    )
 
     resumed = bool(sync_progress["fetch_items"])
     purged_count = 0
@@ -381,11 +764,12 @@ def sync_to_json(
     else:
         # Start a brand-new sync cycle by fetching the server's complete [id, mtime_ms] index.
         prev_meta_updated_ms: int = sync_progress.get("datastore_meta_updated", 0)
+        # `datastore_auth_key` scopes the request to the selected profile's collection.
         meta_entries: list[list[Any]] = (
             stremio_rpc(
                 "datastoreMeta",
-                {"authKey": auth_key, "collection": "libraryItem"},
-                debug_dir=debug_dir,
+                {"authKey": datastore_auth_key, "collection": "libraryItem"},
+                debug_dir=profile_debug_dir,
             )
             or []
         )
@@ -425,7 +809,7 @@ def sync_to_json(
         # Persist the pruned state, newly discovered queue, and meta-updated before starting batch 1.
         save_checkpoint(changed_ids)
 
-    # 2. Drain `fetch_items` in chunks of `batch_size`, checkpointing after every batch.
+    # 3. Drain `fetch_items` in chunks of `batch_size`, checkpointing after every batch.
     fetched_this_run = 0
     remaining_ids: list[str] = list(sync_progress["fetch_items"])
     initial_queue_len = len(remaining_ids)
@@ -434,19 +818,24 @@ def sync_to_json(
         total_batches = math.ceil(initial_queue_len / batch_size)
         for batch_num in range(1, total_batches + 1):
             batch = remaining_ids[:batch_size]
+            # `datastore_auth_key` scopes the request to the selected profile's collection.
             batch_result = (
                 stremio_rpc(
                     "datastoreGet",
                     {
-                        "authKey": auth_key,
+                        "authKey": datastore_auth_key,
                         "collection": "libraryItem",
                         # NOTE: If an item was hard-purged on Stremio's backend
                         # while we request it here, they simply omit that ID
                         # in the response.
                         "ids": batch,
+                        # NOTE: It's *possible* to fetch all data in a single call
+                        # by setting `all=true, ids=[]`, but that doesn't support
+                        # incremental sync, and it may also fail on huge libraries
+                        # due to server-side payload limits or timeouts.
                         "all": False,
                     },
-                    debug_dir=debug_dir,
+                    debug_dir=profile_debug_dir,
                 )
                 or []
             )
@@ -488,16 +877,19 @@ def sync_to_json(
             if remaining_ids and sleep_seconds > 0:
                 time.sleep(sleep_seconds)
 
-    return {
-        "resumed": resumed,
-        "datastore_meta_updated": sync_progress["datastore_meta_updated"],
-        "fetched_this_run": fetched_this_run,
-        "remaining_count": len(sync_progress["fetch_items"]),
-        "purged_count": purged_count,
-        "library_count": len(dump["library"]),
-        "activity_count": len(dump["watch_activity"]),
-        "debug_dir": debug_dir,
-    }
+    return SyncResult(
+        profile=selected_profile,
+        output_path=output_path,
+        resumed=resumed,
+        datastore_meta_updated=sync_progress["datastore_meta_updated"],
+        fetched_this_run=fetched_this_run,
+        remaining_count=len(sync_progress["fetch_items"]),
+        purged_count=purged_count,
+        library_count=len(dump["library"]),
+        activity_count=len(dump["watch_activity"]),
+        account_debug_dir=account_debug_dir,
+        profile_debug_dir=profile_debug_dir,
+    )
 
 
 if __name__ == "__main__":
@@ -508,14 +900,43 @@ if __name__ == "__main__":
         "auth_key",
         nargs="?",
         default=os.environ.get("STREMIO_AUTH_KEY"),
-        help="Stremio web auth token (can also be set via STREMIO_AUTH_KEY env var).",
+        help=(
+            "Stremio auth token (or set STREMIO_AUTH_KEY). Provide the master account auth_key "
+            "to switch between all available profiles, or a sub-profile auth_key to "
+            "sync that single sub-profile directly."
+        ),
+    )
+    parser.add_argument(
+        "-p",
+        "--profile",
+        default=os.environ.get("STREMIO_PROFILE"),
+        help=(
+            "Profile ID or name to sync (or set STREMIO_PROFILE). Defaults to the profile the provided "
+            "auth_key belongs to; requires the master auth_key to select other profiles."
+        ),
+    )
+    parser.add_argument(
+        "--pin",
+        default=os.environ.get("STREMIO_PROFILE_PIN"),
+        help="Optional PIN if the selected sub-profile is PIN-protected (or set STREMIO_PROFILE_PIN).",
+    )
+    parser.add_argument(
+        "--list-profiles",
+        action="store_true",
+        help=(
+            "List all profiles on the account (indicating the main profile and "
+            "which profile the provided auth_key belongs to) and exit."
+        ),
     )
     parser.add_argument(
         "-o",
-        "--output",
+        "--output-dir",
         type=Path,
-        default=DEFAULT_OUTPUT_FILE,
-        help=f"Path to the output JSON file (default: {DEFAULT_OUTPUT_FILE}).",
+        default=DEFAULT_OUTPUT_DIR,
+        help=(
+            f"Base output directory (default: '{DEFAULT_OUTPUT_DIR}'). "
+            "Data is stored under <output_dir>/<profile_id>/stremio_data.json."
+        ),
     )
     parser.add_argument(
         "-b",
@@ -535,22 +956,43 @@ if __name__ == "__main__":
         "-d",
         "--debug",
         action="store_true",
-        help="Write anonymized raw API responses to api_responses/api_<unixtime_ms>_<method>.json next to the output file.",
+        help=(
+            "Write anonymized raw API responses to 'api_responses/' directories "
+            "('<output_dir>/api_responses/' for account auth, and "
+            "'<output_dir>/<profile_id>/api_responses/' for library sync calls)."
+        ),
     )
 
     args = parser.parse_args()
 
     if not args.auth_key:
         parser.error(
-            "auth_key is required (pass it as an argument or set STREMIO_AUTH_KEY)."
+            "auth_key is required (provide it as an argument or set STREMIO_AUTH_KEY)."
         )
 
     try:
+        if args.list_profiles:
+            account_debug_dir = (
+                args.output_dir.resolve() / "api_responses" if args.debug else None
+            )
+            user = get_user(args.auth_key, debug_dir=account_debug_dir)
+            profiles = resolve_profiles(user, account_auth_key=args.auth_key)
+            account_id = user.get("parent_id") or user.get("_id")
+            print(f"Account ID: {account_id} ({user.get('email')})")
+            for prof in profiles:
+                role = "master profile" if prof.main else "sub-profile"
+                pin_note = ", PIN protected" if prof.has_pin else ""
+                current_note = ", current auth_key" if prof.auth_key else ""
+                print(f"  - {prof.name} [{prof.id}] ({role}{pin_note}{current_note})")
+            raise SystemExit(0)
+
         stats = sync_to_json(
             args.auth_key,
-            output_path=args.output,
+            output_dir=args.output_dir,
             batch_size=args.batch_size,
             sleep_seconds=args.sleep,
+            profile=args.profile,
+            pin=args.pin,
             debug=args.debug,
         )
     except KeyboardInterrupt:
@@ -559,12 +1001,17 @@ if __name__ == "__main__":
         )
         raise SystemExit(130) from None
 
-    print(f"\nResumed interrupted sync      : {stats['resumed']}")
-    print(f"datastoreMeta last updated    : {stats['datastore_meta_updated']}")
-    print(f"Fetched this run              : {stats['fetched_this_run']}")
-    print(f"Remaining in queue            : {stats['remaining_count']}")
-    print(f"Purged items                  : {stats['purged_count']}")
-    print(f"Total library items           : {stats['library_count']}")
-    print(f"Total watch activity          : {stats['activity_count']}")
-    if stats["debug_dir"]:
-        print(f"Raw debug logs directory      : {stats['debug_dir']}")
+    prof = stats.profile
+    print(f"\nProfile                       : {prof.name} ({prof.id})")
+    print(f"Output file                   : {stats.output_path}")
+    print(f"Resumed interrupted sync      : {stats.resumed}")
+    print(f"datastoreMeta last updated    : {stats.datastore_meta_updated}")
+    print(f"Fetched this run              : {stats.fetched_this_run}")
+    print(f"Remaining in queue            : {stats.remaining_count}")
+    print(f"Purged items                  : {stats.purged_count}")
+    print(f"Total library items           : {stats.library_count}")
+    print(f"Total watch activity          : {stats.activity_count}")
+    if stats.account_debug_dir:
+        print(f"Account debug logs directory  : {stats.account_debug_dir}")
+    if stats.profile_debug_dir:
+        print(f"Profile debug logs directory  : {stats.profile_debug_dir}")

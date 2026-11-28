@@ -458,6 +458,9 @@ def sync_to_json(
             for raw_item in batch_result:
                 normalized = normalize_item(raw_item)
                 item_id = normalized["id"]
+                # Should never be empty since we query explicit IDs, but guard anyway.
+                if not item_id:
+                    continue
                 existing = items_by_id.get(item_id)
 
                 # When Stremio returns duplicate records for the same `_id` (or when

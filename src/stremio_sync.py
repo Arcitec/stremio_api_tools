@@ -173,7 +173,7 @@ def decode_watched_bitfield(watched_str: str) -> dict[str, Any]:
     or fails decompression, `anchor_length` is omitted and `watched_episode_indices`
     defaults to `[]`.
     """
-    if not watched_str or ":" not in watched_str:
+    if not isinstance(watched_str, str) or not watched_str or ":" not in watched_str:
         return {"last_video_id": None, "watched_episode_indices": []}
 
     parts = watched_str.rsplit(":", 2)
@@ -197,7 +197,7 @@ def decode_watched_bitfield(watched_str: str) -> dict[str, Any]:
         raw_bytes = decompressor.decompress(
             base64.b64decode(b64_payload), MAX_WATCHED_BITFIELD_BYTES
         )
-        if decompressor.unconsumed_tail:
+        if decompressor.unconsumed_tail or not decompressor.eof:
             return {"last_video_id": last_video_id, "watched_episode_indices": []}
     except Exception:  # noqa: BLE001
         return {"last_video_id": last_video_id, "watched_episode_indices": []}

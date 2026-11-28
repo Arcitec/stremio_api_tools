@@ -12,6 +12,7 @@ import copy
 import json
 import math
 import os
+import threading
 import time
 import zlib
 from pathlib import Path
@@ -25,7 +26,22 @@ API_BASE = "https://api.strem.io/api"
 DEFAULT_OUTPUT_FILE = Path("output/stremio_data.json")
 DEFAULT_BATCH_SIZE = 500
 DEFAULT_SLEEP_SECONDS = 1.0
+# NOTE: Tuned so dead connections fail fast while large responses have sufficient time.
+DEFAULT_RPC_TIMEOUT: tuple[float, float] = (20.0, 120.0)
 MAX_WATCHED_BITFIELD_BYTES = 65536
+
+_RPC_SESSION: requests.Session | None = None
+_RPC_SESSION_LOCK = threading.Lock()
+
+
+def _get_rpc_session() -> requests.Session:
+    """Return the lazily initialized module-level `requests.Session` singleton."""
+    global _RPC_SESSION
+    if _RPC_SESSION is None:
+        with _RPC_SESSION_LOCK:
+            if _RPC_SESSION is None:
+                _RPC_SESSION = requests.Session()
+    return _RPC_SESSION
 
 
 def save_atomic(path: Path, data: Any) -> None:
@@ -46,16 +62,29 @@ def stremio_rpc(
     method: str,
     payload: dict[str, Any],
     debug_dir: Path | None = None,
+    session: requests.Session | None = None,
+    timeout: float | tuple[float, float] | None = DEFAULT_RPC_TIMEOUT,
 ) -> Any:
     """
     Execute a Stremio JSON-over-HTTPS RPC call and unwrap the `result` envelope.
+
+    Uses a shared `requests.Session` singleton by default so sequential RPC calls
+    (such as multi-batch `datastoreGet` loops) reuse keep-alive connections.
+
+    `timeout` accepts a float (total socket timeout in seconds), a
+    `(connect_timeout, read_timeout)` tuple, or `None` to disable timeouts.
 
     When `debug_dir` is provided, the raw JSON response is immediately written to:
         `<debug_dir>/api_<unixtime_ms>_<method>.json`
     This logging ensures raw responses are captured immediately as each request
     completes, even if a multi-batch sync is aborted with Ctrl-C.
     """
-    response = requests.post(f"{API_BASE}/{method}", json=payload, timeout=30)
+    active_session = session or _get_rpc_session()
+    response = active_session.post(
+        f"{API_BASE}/{method}",
+        json=payload,
+        timeout=timeout,
+    )
     response.raise_for_status()
     raw_data = response.json()
 

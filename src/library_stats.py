@@ -6,8 +6,6 @@ from collections import Counter
 from pathlib import Path
 from typing import Any
 
-DEFAULT_DATA_FILE = Path("output/stremio_data.json")
-
 
 def main() -> None:
     parser = argparse.ArgumentParser(
@@ -17,8 +15,7 @@ def main() -> None:
         "input_file",
         nargs="?",
         type=Path,
-        default=DEFAULT_DATA_FILE,
-        help=f"Path to the Stremio JSON export file (default: {DEFAULT_DATA_FILE}).",
+        help="Path to the Stremio JSON export file ('stremio_data.json').",
     )
     parser.add_argument(
         "-n",
@@ -29,8 +26,10 @@ def main() -> None:
     )
     args = parser.parse_args()
 
+    if not args.input_file:
+        parser.error("input_file is required.")
     if not args.input_file.is_file():
-        parser.error(f"File not found: {args.input_file}")
+        parser.error(f"File not found: '{args.input_file}'")
     if args.top < 0:
         parser.error("--top must be 0 or greater.")
 

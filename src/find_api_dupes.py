@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
 
 """
-Utility: Analyzes Stremio API responses (saved via the sync script's `--debug` flag)
-to find duplicate database IDs. Useful for comparing exactly what has been duplicated.
+Utility: Analyzes Stremio API responses (saved via the sync script's `--debug`
+or `--debug-dangerous` flags) to find duplicate database IDs. Useful for
+comparing exactly what has been duplicated.
 """
 
 import argparse
@@ -12,14 +13,13 @@ from collections import defaultdict
 from pathlib import Path
 from typing import Any
 
-DEFAULT_API_PATH = Path("output/api_responses")
-FILENAME_RE = re.compile(r"^api_(\d+)_([A-Za-z0-9_]+)\.json$")
+FILENAME_RE = re.compile(r"^api_(\d+)_([A-Za-z0-9_]+?)(?:_dangerous)?\.json$")
 
 
 def find_newest_contiguous_gets(responses_dir: Path) -> list[Path]:
     """
-    Sort all `api_<timestamp_ms>_<method>.json` files chronologically and extract
-    the newest sync cycle's `datastoreGet` calls.
+    Sort all `api_<unixtime_usec>_<method>[_dangerous].json` files chronologically
+    and extract the newest sync cycle's `datastoreGet` calls.
 
     Algorithm (reverse scan from newest to oldest):
       1. Skip any trailing `datastoreMeta` or `getUser` calls from newer incremental
@@ -36,9 +36,9 @@ def find_newest_contiguous_gets(responses_dir: Path) -> list[Path]:
             continue
         match = FILENAME_RE.match(path.name)
         if match:
-            timestamp_ms = int(match.group(1))
+            unixtime_usec = int(match.group(1))
             method = match.group(2)
-            parsed_files.append((timestamp_ms, method, path))
+            parsed_files.append((unixtime_usec, method, path))
 
     # Sort chronologically by timestamp (with filename as deterministic tie-breaker).
     parsed_files.sort(key=lambda entry: (entry[0], entry[2].name))
@@ -63,20 +63,22 @@ def main() -> None:
         )
     )
     parser.add_argument(
-        "responses_dir",
-        nargs="?",
+        "profile_dir",
         type=Path,
-        default=DEFAULT_API_PATH,
-        help=f"Path to the api_responses directory (default: {DEFAULT_API_PATH}).",
+        help="Path to the profile output directory (e.g. 'output/<profile_id>').",
     )
     args = parser.parse_args()
 
-    if not args.responses_dir.is_dir():
-        parser.error(f"Directory not found: {args.responses_dir}")
+    if not args.profile_dir.is_dir():
+        parser.error(f"Profile directory not found: '{args.profile_dir}'")
 
-    get_files = find_newest_contiguous_gets(args.responses_dir)
+    responses_dir = args.profile_dir / "api_responses"
+    if not responses_dir.is_dir():
+        parser.error(f"API responses directory not found: '{responses_dir}'")
+
+    get_files = find_newest_contiguous_gets(responses_dir)
     if not get_files:
-        print(f"No `datastoreGet` response files found in {args.responses_dir}.")
+        print(f"No `datastoreGet` response files found in '{responses_dir}'.")
         return
 
     print(f"Scanning {len(get_files)} `datastoreGet` file(s) from newest active sync:")

@@ -574,10 +574,19 @@ def normalize_item(item: dict[str, Any]) -> dict[str, Any]:
     """
     Convert a raw `libraryItem` document from `datastoreGet` into a clean record.
 
-    Stremio stores both active library entries and watch-history-only entries in
-    the `libraryItem` collection:
-      - `removed == False`: Actively saved in the user's Library.
-      - `removed == True`:  Removed from Library, retained solely for watch history/progress.
+    Important details about `libraryItem` structure:
+      - **Library vs. watch-history-only:** Stremio keeps both in `libraryItem`.
+        `removed == False` means actively saved in the Library;
+        `removed == True` means removed from the Library but retained for watch
+        history/progress.
+        We normalize this to a clearer `in_library` flag instead.
+      - **Addon-scoped IDs (`id`):** Records are keyed by the catalog addon's
+        canonical ID (e.g., IMDb `ttX`, `tmdb:X`, or `kitsu:X`). Switching
+        catalog addons can produce separate entries for the same title under
+        different ID prefixes, each with its own watch state.
+      - **Watched episodes bitfield (`series_watched_decoded`):** Included only
+        when `type == "series"` and `state.watched` is non-empty. See documentation
+        in `decode_watched_bitfield()` for more details about what it means.
     """
     # NOTE: The `or` pattern defends against explicit `null` values in API responses.
     state = item.get("state") or {}
@@ -586,17 +595,17 @@ def normalize_item(item: dict[str, Any]) -> dict[str, Any]:
     progress_pct = round((offset / duration) * 100, 1) if duration > 0 else 0.0
 
     entry: dict[str, Any] = {
-        "id": item.get("_id"),  # Media ID (such as IMDB `ttX` or `kitsu:X`).
+        # Media ID (such as IMDb `ttX`, `tmdb:X`, or `kitsu:X`).
+        "id": item.get("_id"),
         "name": item.get("name"),
         "type": item.get("type"),
-        # NOTE: The response may also have a "temp" boolean field which is only
-        # used for non-library items, and probably indicates watch history that
-        # may be garbage collected by Stremio's database in the future. However,
-        # my own library has "temp" entries that are over 3 years old, so it's
-        # not clear exactly why they expose that flag. It's useless for us.
+        # NOTE: The raw items may also include a `"temp"` boolean (seen only on
+        # non-library entries), likely intended for server-side watch-history
+        # garbage collection. In practice, `"temp"` entries persist for years,
+        # so the flag is ignored here since its exact purpose is unclear.
         "in_library": not item.get("removed", False),
-        "added_at": item.get("_ctime"),  # Creation time.
-        "modified_at": item.get("_mtime"),  # Modification time.
+        "added_at": item.get("_ctime"),  # Creation time (ISO-8601 UTC).
+        "modified_at": item.get("_mtime"),  # Modification time (ISO-8601 UTC).
         "last_watched": state.get("lastWatched"),
         "times_watched": state.get("timesWatched", 0),
         "flagged_watched": state.get("flaggedWatched", 0),

@@ -32,6 +32,7 @@ import threading
 import time
 import zlib
 from dataclasses import dataclass, field
+from enum import Enum
 from pathlib import Path
 from typing import Any
 
@@ -59,6 +60,13 @@ def _get_rpc_session() -> requests.Session:
             if _RPC_SESSION is None:
                 _RPC_SESSION = requests.Session()
     return _RPC_SESSION
+
+
+class DebugMode(Enum):
+    """Controls whether API debug logs redact sensitive fields or write raw responses."""
+
+    SANITIZED = "sanitized"
+    DANGEROUS = "dangerous"
 
 
 @dataclass
@@ -106,6 +114,7 @@ def save_atomic(path: Path, data: Any) -> None:
 def stremio_rpc(
     method: str,
     payload: dict[str, Any],
+    debug_mode: DebugMode | None = None,
     debug_dir: Path | None = None,
     session: requests.Session | None = None,
     timeout: float | tuple[float, float] | None = DEFAULT_RPC_TIMEOUT,
@@ -119,10 +128,11 @@ def stremio_rpc(
     `timeout` accepts a float (total socket timeout in seconds), a
     `(connect_timeout, read_timeout)` tuple, or `None` to disable timeouts.
 
-    When `debug_dir` is provided, the raw JSON response is immediately written to:
-        `<debug_dir>/api_<unixtime_ms>_<method>.json`
-    This logging ensures raw responses are captured immediately as each request
-    completes, even if a multi-batch sync is aborted with Ctrl-C.
+    When both `debug_mode` and `debug_dir` are provided, responses are written
+    immediately as each request completes (so logs are preserved even if a
+    multi-batch sync is aborted or crashes):
+      - `DebugMode.SANITIZED`: `<debug_dir>/api_<unixtime_usec>_<method>.json`
+      - `DebugMode.DANGEROUS`: `<debug_dir>/api_<unixtime_usec>_<method>_dangerous.json`
     """
     active_session = session or _get_rpc_session()
     response = active_session.post(
@@ -133,33 +143,75 @@ def stremio_rpc(
     response.raise_for_status()
     raw_data = response.json()
 
-    if debug_dir is not None:
-        timestamp_ms = int(time.time() * 1000)
-        sanitized = copy.deepcopy(raw_data)
+    if debug_mode is not None and debug_dir is not None:
+        unixtime_usec: int = time.time_ns() // 1_000  # Microseconds.
         safe_method = method.replace("/", "_")
+        suffix = "_dangerous" if debug_mode == DebugMode.DANGEROUS else ""
+        debug_path = debug_dir / f"api_{unixtime_usec}_{safe_method}{suffix}.json"
 
-        # Strip sensitive account identifiers and profile session keys before saving debug logs.
-        result = sanitized.get("result")
-        if isinstance(result, dict):
-            if method == "getUser":
-                if "_id" in result:
-                    result["_id"] = "ANONYMOUS"
-                if "email" in result:
-                    result["email"] = "anonymous@example.com"
-                if "parent_id" in result:
-                    result["parent_id"] = "ANONYMOUS_PARENT"
-            elif method == "premiumPrefs/authenticateProfile" and "authKey" in result:
-                result["authKey"] = "REDACTED"
+        if debug_mode == DebugMode.DANGEROUS:
+            save_atomic(debug_path, raw_data)
+        else:
 
-        debug_path = debug_dir / f"api_{timestamp_ms}_{safe_method}.json"
-        save_atomic(debug_path, sanitized)
+            def sanitize_user_info(user_info: Any) -> None:
+                if not isinstance(user_info, dict):
+                    return
+
+                # Map real profile IDs to deterministic placeholders so `_id`,
+                # `parent_id`, and `userProfiles` keys remain referentially consistent.
+                id_map: dict[str, str] = {}
+                premium_prefs = user_info.get("premiumPrefs")
+                if isinstance(premium_prefs, dict):
+                    raw_profiles = premium_prefs.get("userProfiles")
+                    if isinstance(raw_profiles, dict):
+                        sanitized_profiles: dict[str, Any] = {}
+                        for idx, (profile_id, profile_data) in enumerate(
+                            raw_profiles.items()
+                        ):
+                            placeholder = f"ANONYMOUS_PROFILE_{idx}"
+                            id_map[profile_id] = placeholder
+                            if (
+                                isinstance(profile_data, dict)
+                                and "name" in profile_data
+                            ):
+                                profile_data["name"] = f"Anonymous Profile {idx}"
+                            sanitized_profiles[placeholder] = profile_data
+                        premium_prefs["userProfiles"] = sanitized_profiles
+
+                if isinstance(user_info.get("_id"), str):
+                    user_info["_id"] = id_map.get(user_info["_id"], "ANONYMOUS")
+                if isinstance(user_info.get("parent_id"), str):
+                    user_info["parent_id"] = id_map.get(
+                        user_info["parent_id"], "ANONYMOUS_PARENT"
+                    )
+                if "email" in user_info:
+                    user_info["email"] = "anonymous@example.com"
+
+            # Make a copy so we don't mutate the actual response data.
+            sanitized = copy.deepcopy(raw_data)
+
+            # Strip sensitive account identifiers and profile session keys before saving debug logs.
+            result = sanitized.get("result")
+            if isinstance(result, dict):
+                if method == "getUser":
+                    sanitize_user_info(result)
+                elif method == "premiumPrefs/authenticateProfile":
+                    if "authKey" in result:
+                        result["authKey"] = "REDACTED"
+                    sanitize_user_info(result.get("user"))
+
+            save_atomic(debug_path, sanitized)
 
     if raw_data.get("error"):
         raise RuntimeError(f"Stremio API error on {method}: {raw_data['error']}")
     return raw_data.get("result")
 
 
-def get_user(auth_key: str, debug_dir: Path | None = None) -> dict[str, Any]:
+def get_user(
+    auth_key: str,
+    debug_mode: DebugMode | None = None,
+    debug_dir: Path | None = None,
+) -> dict[str, Any]:
     """
     Fetch the Stremio user document for `auth_key` (either the root account
     document for a master token, or the sub-profile document for a scoped token).
@@ -167,6 +219,7 @@ def get_user(auth_key: str, debug_dir: Path | None = None) -> dict[str, Any]:
     result = stremio_rpc(
         "getUser",
         {"type": "GetUser", "authKey": auth_key},
+        debug_mode=debug_mode,
         debug_dir=debug_dir,
     )
     if not isinstance(result, dict):
@@ -322,6 +375,7 @@ def match_profile(
 def try_cached_profile_key(
     cached_key: Any,
     expected_profile_id: str,
+    debug_mode: DebugMode | None = None,
     debug_dir: Path | None = None,
 ) -> str | None:
     """
@@ -347,7 +401,7 @@ def try_cached_profile_key(
         return None
 
     try:
-        cached_user = get_user(clean_key, debug_dir=debug_dir)
+        cached_user = get_user(clean_key, debug_mode=debug_mode, debug_dir=debug_dir)
     except requests.HTTPError as exc:
         # Check for HTTP 401 Unauthorized / 403 Forbidden.
         if exc.response is not None and exc.response.status_code in (401, 403):
@@ -365,6 +419,7 @@ def authenticate_profile(
     account_auth_key: str,
     profile: StremioProfile,
     pin: str | None = None,
+    debug_mode: DebugMode | None = None,
     debug_dir: Path | None = None,
 ) -> None:
     """
@@ -400,6 +455,7 @@ def authenticate_profile(
             "profileId": profile.id,
             "pin": clean_pin,
         },
+        debug_mode=debug_mode,
         debug_dir=debug_dir,
     )
     if (
@@ -614,7 +670,7 @@ def sync_to_json(
     sleep_seconds: float = DEFAULT_SLEEP_SECONDS,
     profile: str | None = None,
     pin: str | None = None,
-    debug: bool = False,
+    debug_mode: DebugMode | None = None,
 ) -> SyncResult:
     """
     Incrementally synchronize a Stremio profile's `libraryItem` collection to:
@@ -655,10 +711,13 @@ def sync_to_json(
     if sleep_seconds < 0:
         raise ValueError("sleep_seconds cannot be negative")
 
-    account_debug_dir = output_dir.resolve() / "api_responses" if debug else None
+    output_dir_absolute = output_dir.resolve()
+    account_debug_dir = (
+        output_dir_absolute / "api_responses" if debug_mode is not None else None
+    )
 
     # 1. Verify caller token via `getUser` and resolve the target profile.
-    user = get_user(auth_key, debug_dir=account_debug_dir)
+    user = get_user(auth_key, debug_mode=debug_mode, debug_dir=account_debug_dir)
     is_master_auth_key = "parent_id" not in user
     selected_profile = match_profile(
         resolve_profiles(user, account_auth_key=auth_key),
@@ -667,9 +726,11 @@ def sync_to_json(
 
     # Each profile maintains an isolated `libraryItem` collection and independent
     # `mtime` timestamps on the server, so sync state is stored per profile ID.
-    profile_dir = output_dir.resolve() / selected_profile.id
+    profile_dir = output_dir_absolute / selected_profile.id
     output_path = profile_dir / "stremio_data.json"
-    profile_debug_dir = profile_dir.resolve() / "api_responses" if debug else None
+    profile_debug_dir = (
+        profile_dir / "api_responses" if debug_mode is not None else None
+    )
 
     dump = load_existing_dump(output_path)
     sync_progress: dict[str, Any] = dump["sync_progress"]
@@ -697,6 +758,7 @@ def sync_to_json(
         selected_profile.auth_key = try_cached_profile_key(
             cached_key,
             selected_profile.id,
+            debug_mode=debug_mode,
             debug_dir=account_debug_dir,
         )
 
@@ -706,6 +768,7 @@ def sync_to_json(
             auth_key,
             selected_profile,
             pin=pin,
+            debug_mode=debug_mode,
             debug_dir=account_debug_dir,
         )
         minted_new_token = True
@@ -769,6 +832,7 @@ def sync_to_json(
             stremio_rpc(
                 "datastoreMeta",
                 {"authKey": datastore_auth_key, "collection": "libraryItem"},
+                debug_mode=debug_mode,
                 debug_dir=profile_debug_dir,
             )
             or []
@@ -835,6 +899,7 @@ def sync_to_json(
                         # due to server-side payload limits or timeouts.
                         "all": False,
                     },
+                    debug_mode=debug_mode,
                     debug_dir=profile_debug_dir,
                 )
                 or []
@@ -957,9 +1022,18 @@ if __name__ == "__main__":
         "--debug",
         action="store_true",
         help=(
-            "Write anonymized raw API responses to 'api_responses/' directories "
+            "Write anonymized API responses to 'api_responses/' directories "
             "('<output_dir>/api_responses/' for account auth, and "
             "'<output_dir>/<profile_id>/api_responses/' for library sync calls)."
+        ),
+    )
+    parser.add_argument(
+        "--debug-dangerous",
+        action="store_true",
+        help=(
+            "Enable debug logging (same as --debug) but write unredacted raw API "
+            "responses (saved with a '_dangerous' filename suffix), which includes "
+            "account IDs, profile names, emails, and session auth keys."
         ),
     )
 
@@ -970,12 +1044,24 @@ if __name__ == "__main__":
             "auth_key is required (provide it as an argument or set STREMIO_AUTH_KEY)."
         )
 
+    debug_mode: DebugMode | None = None
+    if args.debug_dangerous:
+        debug_mode = DebugMode.DANGEROUS
+    elif args.debug:
+        debug_mode = DebugMode.SANITIZED
+
     try:
         if args.list_profiles:
             account_debug_dir = (
-                args.output_dir.resolve() / "api_responses" if args.debug else None
+                args.output_dir.resolve() / "api_responses"
+                if debug_mode is not None
+                else None
             )
-            user = get_user(args.auth_key, debug_dir=account_debug_dir)
+            user = get_user(
+                args.auth_key,
+                debug_mode=debug_mode,
+                debug_dir=account_debug_dir,
+            )
             profiles = resolve_profiles(user, account_auth_key=args.auth_key)
             account_id = user.get("parent_id") or user.get("_id")
             print(f"Account ID: {account_id} ({user.get('email')})")
@@ -993,7 +1079,7 @@ if __name__ == "__main__":
             sleep_seconds=args.sleep,
             profile=args.profile,
             pin=args.pin,
-            debug=args.debug,
+            debug_mode=debug_mode,
         )
     except KeyboardInterrupt:
         print(

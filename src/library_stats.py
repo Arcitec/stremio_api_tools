@@ -35,13 +35,21 @@ def main() -> None:
 
     data = json.loads(args.input_file.read_text(encoding="utf-8"))
 
+    profile = data.get("profile") or {}
+    profile_id = profile.get("id") or "Unknown"
+    profile_name = profile.get("name") or "Unknown"
+
+    print("=== Profile ===")
+    print(f"Name                  : {profile_name}")
+    print(f"ID                    : {profile_id}")
+
     # 1. Library count.
     library = [item for item in (data.get("library") or [])]
     lib_counts = Counter(item.get("type") or "unknown" for item in library)
     lib_movies = lib_counts.pop("movie", 0)
     lib_series = lib_counts.pop("series", 0)
 
-    print("=== Library ===")
+    print("\n=== Library ===")
     print(f"Total library items   : {len(library)}")
     print(f"Movies                : {lib_movies}")
     print(f"TV Shows (series)     : {lib_series}")
